@@ -64,7 +64,7 @@
     </key>
 
     <key name="pointer-drag-only-in-window" type="b">
-      <default>true</default>
+      <default>false</default>
       <summary>Only enable three-finger click-and-drag inside windows</summary>
       <description>When enabled, three-finger drag selects text/drags inside windows while empty desktop areas still trigger 3-finger directional swipes.</description>
     </key>

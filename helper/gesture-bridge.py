@@ -1,21 +1,22 @@
 #!/usr/bin/env python3
 """
-Touchpad Flow - X11 touchpad gesture bridge for GNOME Shell 48.
+Touchpad Flow - X11 touchpad gesture & XTest pointer bridge for GNOME Shell 48+.
 
 Backend priority (automatic):
 1. XInput 2.4 (libX11.so.6 + libXi.so.6) via XIGrabSwipeGestureBegin on the root
    window. Requires NO sudo, NO `input` group membership, NO relogin, and NO
    extra apt packages on Debian 13 (Xorg 21.1+).
-2. libinput C library (libinput.so.10 + libudev.so.1) via ctypes (used as
-   fallback if XInput 2.4 is unavailable or another client holds a swipe grab;
-   requires `input` group membership).
+2. libinput C library (libinput.so.10 + libudev.so.1) via ctypes (fallback if
+   XInput 2.4 is unavailable or another client holds a swipe grab; requires
+   `input` group membership).
 3. `libinput debug-events` CLI fallback (if libinput-tools is installed).
 
-Privacy & performance:
-- Only 3+ finger swipe gestures are captured; keyboards, normal 1-finger pointer
-  motion, 2-finger scroll, and pinch gestures are untouched.
-- Uses blocking select() on the X11 / libinput fd (0% CPU when idle).
-- Uses Linux PR_SET_PDEATHSIG so it exits immediately if GNOME Shell terminates.
+Bidirectional XTest support (stdin JSON-Lines):
+- Receives lightweight commands from GNOME Shell over stdin (`btn`, `move`) and
+  injects real X11 pointer events via libXtst.so.6 (XTestFakeButtonEvent and
+  XTestFakeMotionEvent) so 3-finger click-and-drag text selection works natively
+  in every X11 application (browsers, terminals, editors, GTK, Qt, Electron).
+- Automatically releases any held virtual mouse button on exit or stdin EOF.
 """
 
 import ctypes
@@ -94,6 +95,193 @@ def load_shared_lib(candidates):
         except OSError:
             continue
     return None
+
+
+# ==================== XTest Pointer Injector (Zero-Sudo X11) ====================
+
+class XTestInjector:
+    """Injects real X11 mouse button and motion events via libXtst.so.6."""
+
+    def __init__(self):
+        self._libx11 = None
+        self._libxtst = None
+        self._dpy = None
+        self._pressed_buttons = set()
+        self._available = False
+        self._init_xtest()
+
+    @property
+    def available(self):
+        return self._available
+
+    def _init_xtest(self):
+        if not os.environ.get("DISPLAY"):
+            return
+
+        libx11 = load_shared_lib(["libX11.so.6", ctypes.util.find_library("X11"), "libX11.so"])
+        libxtst = load_shared_lib(["libXtst.so.6", ctypes.util.find_library("Xtst"), "libXtst.so"])
+        if not libx11 or not libxtst:
+            return
+
+        libx11.XOpenDisplay.restype = ctypes.c_void_p
+        libx11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        libx11.XCloseDisplay.restype = ctypes.c_int
+        libx11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+        libx11.XFlush.restype = ctypes.c_int
+        libx11.XFlush.argtypes = [ctypes.c_void_p]
+
+        libxtst.XTestQueryExtension.restype = ctypes.c_int
+        libxtst.XTestQueryExtension.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_int),
+        ]
+        libxtst.XTestFakeButtonEvent.restype = ctypes.c_int
+        libxtst.XTestFakeButtonEvent.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint,
+            ctypes.c_int,
+            ctypes.c_ulong,
+        ]
+        libxtst.XTestFakeMotionEvent.restype = ctypes.c_int
+        libxtst.XTestFakeMotionEvent.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_ulong,
+        ]
+        if hasattr(libxtst, "XTestGrabControl"):
+            libxtst.XTestGrabControl.restype = ctypes.c_int
+            libxtst.XTestGrabControl.argtypes = [ctypes.c_void_p, ctypes.c_int]
+
+        dpy = libx11.XOpenDisplay(None)
+        if not dpy:
+            return
+
+        ev_base = ctypes.c_int(0)
+        err_base = ctypes.c_int(0)
+        major = ctypes.c_int(0)
+        minor = ctypes.c_int(0)
+        if not libxtst.XTestQueryExtension(
+            dpy,
+            ctypes.byref(ev_base),
+            ctypes.byref(err_base),
+            ctypes.byref(major),
+            ctypes.byref(minor),
+        ):
+            libx11.XCloseDisplay(dpy)
+            return
+
+        if hasattr(libxtst, "XTestGrabControl"):
+            libxtst.XTestGrabControl(dpy, 1)
+
+        self._libx11 = libx11
+        self._libxtst = libxtst
+        self._dpy = dpy
+        self._available = True
+
+    def set_button(self, button, pressed):
+        if not self._available or not self._dpy:
+            return
+        btn = int(button)
+        is_press = 1 if pressed else 0
+        self._libxtst.XTestFakeButtonEvent(self._dpy, btn, is_press, 0)
+        self._libx11.XFlush(self._dpy)
+        if pressed:
+            self._pressed_buttons.add(btn)
+        else:
+            self._pressed_buttons.discard(btn)
+
+    def move_pointer(self, x, y):
+        if not self._available or not self._dpy:
+            return
+        # screen_number = -1 uses the screen the pointer is currently on
+        self._libxtst.XTestFakeMotionEvent(self._dpy, -1, int(round(x)), int(round(y)), 0)
+        self._libx11.XFlush(self._dpy)
+
+    def release_all(self):
+        if not self._available or not self._dpy:
+            return
+        for btn in list(self._pressed_buttons):
+            self._libxtst.XTestFakeButtonEvent(self._dpy, btn, 0, 0)
+        self._pressed_buttons.clear()
+        self._libx11.XFlush(self._dpy)
+
+    def handle_command(self, line):
+        try:
+            msg = json.loads(line)
+        except Exception:
+            return
+        cmd = msg.get("cmd")
+        if cmd == "btn":
+            self.set_button(msg.get("b", 1), bool(msg.get("p", False)))
+        elif cmd == "move":
+            if "x" in msg and "y" in msg:
+                self.move_pointer(msg["x"], msg["y"])
+        elif cmd == "release_all":
+            self.release_all()
+
+    def close(self):
+        if self._dpy:
+            try:
+                self.release_all()
+            except Exception:
+                pass
+            try:
+                self._libx11.XCloseDisplay(self._dpy)
+            except Exception:
+                pass
+            self._dpy = None
+            self._available = False
+
+
+class StdinCommandReader:
+    """Non-blocking line reader for stdin JSON commands from GNOME Shell."""
+
+    def __init__(self, injector):
+        self._injector = injector
+        self._buf = b""
+        self._eof = False
+        self._fd = None
+        try:
+            fd = sys.stdin.fileno()
+            if not os.isatty(fd):
+                os.set_blocking(fd, False)
+                self._fd = fd
+        except Exception:
+            self._fd = None
+
+    @property
+    def fd(self):
+        return None if self._eof else self._fd
+
+    @property
+    def eof(self):
+        return self._eof
+
+    def drain(self):
+        if self._fd is None or self._eof:
+            return
+        while True:
+            try:
+                chunk = os.read(self._fd, 4096)
+            except BlockingIOError:
+                break
+            except OSError:
+                self._eof = True
+                break
+            if not chunk:
+                self._eof = True
+                break
+            self._buf += chunk
+            while b"\n" in self._buf:
+                raw_line, self._buf = self._buf.split(b"\n", 1)
+                line = raw_line.decode("utf-8", errors="ignore").strip()
+                if line:
+                    self._injector.handle_command(line)
 
 
 # ==================== Backend 1: XInput 2.4 (Zero-Sudo) ====================
@@ -207,7 +395,7 @@ def _xi_set_mask(buf, evtype):
     buf[evtype >> 3] |= 1 << (evtype & 7)
 
 
-def run_xinput24(check_only=False):
+def run_xinput24(injector, check_only=False):
     """
     Try zero-sudo XInput 2.4 passive root-window swipe grab.
     Returns True if handled (success or check_only completed), False to fall back.
@@ -220,11 +408,9 @@ def run_xinput24(check_only=False):
     if not libx11 or not libxi:
         return False
 
-    # Require XInput 2.4 symbol in libXi
     if not hasattr(libxi, "XIGrabSwipeGestureBegin"):
         return False
 
-    # Configure X11 / libXi signatures
     XERROR_HANDLER = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(XErrorEvent))
 
     libx11.XOpenDisplay.restype = ctypes.c_void_p
@@ -324,7 +510,6 @@ def run_xinput24(check_only=False):
         if status != 0 or (major.value < 2 or (major.value == 2 and minor.value < 4)):
             return False
 
-        # Discover gesture-capable touchpads and their master pointers
         ndevices = ctypes.c_int(0)
         devs = libxi.XIQueryDevice(dpy, XI_ALL_DEVICES, ctypes.byref(ndevices))
         if not devs:
@@ -372,6 +557,7 @@ def run_xinput24(check_only=False):
             emit({
                 "t": "ready",
                 "mode": "xinput-2.4",
+                "xtest": injector.available,
                 "devices": devices_report,
             })
             sys.exit(0)
@@ -411,15 +597,22 @@ def run_xinput24(check_only=False):
         emit({
             "t": "ready",
             "mode": "xinput-2.4",
+            "xtest": injector.available,
             "devices": devices_report,
         })
 
         xfd = libx11.XConnectionNumber(dpy)
+        stdin_reader = StdinCommandReader(injector)
         xev = XEvent()
         active_fingers = 0
 
         try:
             while _running:
+                if stdin_reader.fd is not None:
+                    stdin_reader.drain()
+                    if stdin_reader.eof:
+                        break
+
                 while libx11.XPending(dpy) > 0:
                     libx11.XNextEvent(dpy, ctypes.byref(xev))
                     if xev.type != GENERIC_EVENT:
@@ -441,6 +634,8 @@ def run_xinput24(check_only=False):
                             ).contents
                             detail_fingers = int(gev.detail)
                             if evtype == XI_GESTURE_SWIPE_BEGIN:
+                                # Safety net: never start a new swipe with a stale held button
+                                injector.release_all()
                                 active_fingers = detail_fingers
                                 if active_fingers >= 3:
                                     emit({"t": "swipe_begin", "f": active_fingers})
@@ -465,11 +660,21 @@ def run_xinput24(check_only=False):
 
                 if not _running:
                     break
+
+                watch_fds = [xfd]
+                if stdin_reader.fd is not None:
+                    watch_fds.append(stdin_reader.fd)
                 try:
-                    select.select([xfd], [], [], 1.0)
+                    rlist, _, _ = select.select(watch_fds, [], [], 1.0)
                 except InterruptedError:
                     continue
+
+                if stdin_reader.fd is not None and stdin_reader.fd in rlist:
+                    stdin_reader.drain()
+                    if stdin_reader.eof:
+                        break
         finally:
+            injector.release_all()
             for dev_id in grabbed_devices:
                 mods = XIGrabModifiers(XI_ANY_MODIFIER, 0)
                 libxi.XIUngrabSwipeGestureBegin(dpy, dev_id, root, 1, ctypes.byref(mods))
@@ -482,7 +687,7 @@ def run_xinput24(check_only=False):
 
 # ==================== Backend 2: libinput ctypes (Fallback) ====================
 
-def run_ctypes_libinput(check_only=False):
+def run_ctypes_libinput(injector, check_only=False):
     libinput = load_shared_lib([
         "libinput.so.10",
         ctypes.util.find_library("input"),
@@ -626,6 +831,7 @@ def run_ctypes_libinput(check_only=False):
                     gev = libinput.libinput_event_get_gesture_event(ev)
                     fingers = libinput.libinput_event_gesture_get_finger_count(gev)
                     if fingers >= 3:
+                        injector.release_all()
                         emit({"t": "swipe_begin", "f": fingers})
                 elif ev_type == LIBINPUT_EVENT_GESTURE_SWIPE_UPDATE:
                     gev = libinput.libinput_event_get_gesture_event(ev)
@@ -654,7 +860,7 @@ def run_ctypes_libinput(check_only=False):
         emit({
             "t": "error",
             "code": "NO_PERMISSION",
-            "msg": "XInput 2.4 不可用且无权限读取 /dev/input/event*。请确认 Xorg 使用 libinput 驱动（免 sudo），或将用户加入 input 组。",
+            "msg": "XInput 2.4 unavailable and no permission to read /dev/input/event*.",
         })
         libinput.libinput_unref(li)
         libudev.udev_unref(udev)
@@ -666,7 +872,7 @@ def run_ctypes_libinput(check_only=False):
         emit({
             "t": "warn" if not check_only else "error",
             "code": "NO_TOUCHPAD",
-            "msg": "未检测到支持多指手势的触控板设备（如连接蓝牙触控板后将自动识别）",
+            "msg": "No gesture-capable touchpad detected.",
         })
         if check_only:
             libinput.libinput_unref(li)
@@ -676,6 +882,7 @@ def run_ctypes_libinput(check_only=False):
         emit({
             "t": "ready",
             "mode": "libinput-ctypes",
+            "xtest": injector.available,
             "devices": list(gesture_devices.values()),
         })
         if check_only:
@@ -684,15 +891,24 @@ def run_ctypes_libinput(check_only=False):
             sys.exit(0)
 
     fd = libinput.libinput_get_fd(li)
+    stdin_reader = StdinCommandReader(injector)
     try:
         while _running:
+            watch_fds = [fd]
+            if stdin_reader.fd is not None:
+                watch_fds.append(stdin_reader.fd)
             try:
-                rlist, _, _ = select.select([fd], [], [], 1.0)
+                rlist, _, _ = select.select(watch_fds, [], [], 1.0)
             except InterruptedError:
                 continue
-            if rlist:
+            if fd in rlist:
                 process_events()
+            if stdin_reader.fd is not None and stdin_reader.fd in rlist:
+                stdin_reader.drain()
+                if stdin_reader.eof:
+                    break
     finally:
+        injector.release_all()
         libinput.libinput_unref(li)
         libudev.udev_unref(udev)
 
@@ -701,13 +917,13 @@ def run_ctypes_libinput(check_only=False):
 
 # ==================== Backend 3: libinput CLI (Last Fallback) ====================
 
-def run_cli_fallback(check_only=False):
+def run_cli_fallback(injector, check_only=False):
     libinput_bin = shutil.which("libinput")
     if not libinput_bin:
         emit({
             "t": "error",
             "code": "NO_BACKEND",
-            "msg": "XInput 2.4 与 libinput 后端均不可用（请确保在 X11 会话中运行，且触控板由 xserver-xorg-input-libinput 驱动）",
+            "msg": "Neither XInput 2.4 nor libinput backend is available.",
         })
         sys.exit(1)
 
@@ -722,10 +938,15 @@ def run_cli_fallback(check_only=False):
             emit({
                 "t": "error",
                 "code": "NO_PERMISSION",
-                "msg": "XInput 2.4 不可用且无权限读取 /dev/input/event*。",
+                "msg": "XInput 2.4 unavailable and no permission to read /dev/input/event*.",
             })
             sys.exit(2)
-        emit({"t": "ready", "mode": "libinput-cli", "devices": ["libinput-cli"]})
+        emit({
+            "t": "ready",
+            "mode": "libinput-cli",
+            "xtest": injector.available,
+            "devices": ["libinput-cli"],
+        })
         sys.exit(0)
 
     stdbuf = shutil.which("stdbuf")
@@ -734,49 +955,82 @@ def run_cli_fallback(check_only=False):
         cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True,
-        bufsize=1,
+        bufsize=0,
     )
 
     re_begin = re.compile(r"GESTURE_SWIPE_BEGIN\s+\S+\s+(\d+)")
     re_update = re.compile(r"GESTURE_SWIPE_UPDATE\s+\S+\s+(\d+)\s+([-\d.]+)/([-\d.]+)")
     re_end = re.compile(r"GESTURE_SWIPE_END\s+\S+\s+(\d+)(?:\s+(cancelled))?")
 
-    emit({"t": "ready", "mode": "libinput-cli", "devices": ["libinput-cli"]})
+    emit({
+        "t": "ready",
+        "mode": "libinput-cli",
+        "xtest": injector.available,
+        "devices": ["libinput-cli"],
+    })
+
+    out_fd = proc.stdout.fileno()
+    os.set_blocking(out_fd, False)
+    stdin_reader = StdinCommandReader(injector)
+    out_buf = b""
 
     try:
-        for line in proc.stdout:
-            if not _running:
-                break
-            if "GESTURE_SWIPE_" not in line:
+        while _running:
+            watch_fds = [out_fd]
+            if stdin_reader.fd is not None:
+                watch_fds.append(stdin_reader.fd)
+            try:
+                rlist, _, _ = select.select(watch_fds, [], [], 1.0)
+            except InterruptedError:
                 continue
-            m = re_update.search(line)
-            if m:
-                fingers = int(m.group(1))
-                if fingers >= 3:
-                    emit({
-                        "t": "swipe_update",
-                        "f": fingers,
-                        "dx": float(m.group(2)),
-                        "dy": float(m.group(3)),
-                    })
-                continue
-            m = re_begin.search(line)
-            if m:
-                fingers = int(m.group(1))
-                if fingers >= 3:
-                    emit({"t": "swipe_begin", "f": fingers})
-                continue
-            m = re_end.search(line)
-            if m:
-                fingers = int(m.group(1))
-                if fingers >= 3:
-                    emit({
-                        "t": "swipe_end",
-                        "f": fingers,
-                        "c": bool(m.group(2)),
-                    })
+
+            if stdin_reader.fd is not None and stdin_reader.fd in rlist:
+                stdin_reader.drain()
+                if stdin_reader.eof:
+                    break
+
+            if out_fd in rlist:
+                try:
+                    chunk = os.read(out_fd, 4096)
+                except BlockingIOError:
+                    chunk = b""
+                if not chunk:
+                    break
+                out_buf += chunk
+                while b"\n" in out_buf:
+                    raw_line, out_buf = out_buf.split(b"\n", 1)
+                    line = raw_line.decode("utf-8", errors="ignore")
+                    if "GESTURE_SWIPE_" not in line:
+                        continue
+                    m = re_update.search(line)
+                    if m:
+                        fingers = int(m.group(1))
+                        if fingers >= 3:
+                            emit({
+                                "t": "swipe_update",
+                                "f": fingers,
+                                "dx": float(m.group(2)),
+                                "dy": float(m.group(3)),
+                            })
+                        continue
+                    m = re_begin.search(line)
+                    if m:
+                        fingers = int(m.group(1))
+                        if fingers >= 3:
+                            injector.release_all()
+                            emit({"t": "swipe_begin", "f": fingers})
+                        continue
+                    m = re_end.search(line)
+                    if m:
+                        fingers = int(m.group(1))
+                        if fingers >= 3:
+                            emit({
+                                "t": "swipe_end",
+                                "f": fingers,
+                                "c": bool(m.group(2)),
+                            })
     finally:
+        injector.release_all()
         proc.terminate()
         try:
             proc.wait(timeout=2)
@@ -792,10 +1046,14 @@ def main():
     check_only = "--check" in sys.argv
     force_libinput = "--libinput" in sys.argv
 
-    if not force_libinput and run_xinput24(check_only=check_only):
-        return
-    if not run_ctypes_libinput(check_only=check_only):
-        run_cli_fallback(check_only=check_only)
+    injector = XTestInjector()
+    try:
+        if not force_libinput and run_xinput24(injector, check_only=check_only):
+            return
+        if not run_ctypes_libinput(injector, check_only=check_only):
+            run_cli_fallback(injector, check_only=check_only)
+    finally:
+        injector.close()
 
 
 if __name__ == "__main__":

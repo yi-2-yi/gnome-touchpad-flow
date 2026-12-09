@@ -13,7 +13,6 @@ export default class TouchpadFlowExtension extends Extension {
     enable() {
         this._settings = this.getSettings();
         this._dragger = new WindowDragger(this._settings);
-        this._pointerDragger = new PointerDragger(this._settings);
         this._actions = new ActionRunner(this._settings);
 
         this._accumX = 0;
@@ -29,6 +28,7 @@ export default class TouchpadFlowExtension extends Extension {
             onSwipeEnd: (fingers, cancelled) => this._onSwipeEnd(fingers, cancelled),
             onStatus: status => this._onBackendStatus(status),
         });
+        this._pointerDragger = new PointerDragger(this._settings, this._backend);
         this._backend.start();
     }
 
