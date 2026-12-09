@@ -186,6 +186,21 @@ export default class TouchpadFlowPreferences extends ExtensionPreferences {
         settings.bind('enable-pointer-drag', enablePointerDragRow, 'active', Gio.SettingsBindFlags.DEFAULT);
         pointerDragGroup.add(enablePointerDragRow);
 
+        const fingerOptions = [4, 3];
+        const fingerLabels = [t.opt_fingers_4, t.opt_fingers_3];
+        const fingersRow = new Adw.ComboRow({
+            title: t.row_pointer_drag_fingers,
+            subtitle: t.row_pointer_drag_fingers_sub,
+            model: Gtk.StringList.new(fingerLabels),
+        });
+        const curFingers = settings.get_int('pointer-drag-fingers');
+        fingersRow.set_selected(Math.max(0, fingerOptions.indexOf(curFingers)));
+        fingersRow.connect('notify::selected', () => {
+            const val = fingerOptions[fingersRow.get_selected()] ?? 4;
+            settings.set_int('pointer-drag-fingers', val);
+        });
+        pointerDragGroup.add(fingersRow);
+
         const onlyInWindowRow = new Adw.SwitchRow({
             title: t.row_pointer_drag_only_win,
             subtitle: t.row_pointer_drag_only_win_sub,

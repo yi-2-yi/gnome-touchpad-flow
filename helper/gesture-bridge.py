@@ -38,6 +38,7 @@ GENERIC_EVENT = 35
 XI_ALL_DEVICES = 0
 XI_ALL_MASTER_DEVICES = 1
 XI_MASTER_POINTER = 1
+XI_SLAVE_POINTER = 3
 XI_GESTURE_CLASS = 9
 
 XI_GRAB_MODE_ASYNC = 1
@@ -516,6 +517,7 @@ def run_xinput24(injector, check_only=False):
             return False
 
         gesture_device_names = []
+        slave_gesture_ids = []
         master_pointer_ids = []
         gesture_master_ids = set()
 
@@ -536,7 +538,12 @@ def run_xinput24(injector, check_only=False):
 
                 if has_gesture:
                     name = info.name.decode("utf-8", errors="replace") if info.name else f"Device {info.deviceid}"
-                    if info.use == XI_MASTER_POINTER:
+                    if info.use == XI_SLAVE_POINTER:
+                        slave_gesture_ids.append(info.deviceid)
+                        gesture_device_names.append(name)
+                        if info.attachment > 0:
+                            gesture_master_ids.add(info.attachment)
+                    elif info.use == XI_MASTER_POINTER:
                         gesture_master_ids.add(info.deviceid)
                     else:
                         gesture_device_names.append(name)
@@ -546,17 +553,18 @@ def run_xinput24(injector, check_only=False):
             libxi.XIFreeDeviceInfo(devs)
 
         target_masters = sorted(gesture_master_ids) if gesture_master_ids else master_pointer_ids[:1]
-        if not target_masters:
+        if not slave_gesture_ids and not target_masters:
             return False
 
         # In --check mode, avoid grabbing so we never collide with a live running bridge
         if check_only:
             if not gesture_device_names and not gesture_master_ids:
                 return False
+            mode_label = "xinput-2.4-slave" if slave_gesture_ids else "xinput-2.4-master"
             devices_report = gesture_device_names or [f"XInput 2.4 (device {d})" for d in target_masters]
             emit({
                 "t": "ready",
-                "mode": "xinput-2.4",
+                "mode": mode_label,
                 "xtest": injector.available,
                 "devices": devices_report,
             })
@@ -570,25 +578,36 @@ def run_xinput24(injector, check_only=False):
         _xi_set_mask(mask_buf, XI_GESTURE_SWIPE_UPDATE)
         _xi_set_mask(mask_buf, XI_GESTURE_SWIPE_END)
 
-        grabbed_devices = []
-        for dev_id in target_masters:
-            ev_mask = XIEventMask(dev_id, 8, mask_buf)
-            mods = XIGrabModifiers(XI_ANY_MODIFIER, 0)
-            x_errors.clear()
-            failed = libxi.XIGrabSwipeGestureBegin(
-                dpy,
-                dev_id,
-                root,
-                XI_GRAB_MODE_ASYNC,
-                XI_GRAB_MODE_ASYNC,
-                0,  # owner_events = False
-                ctypes.byref(ev_mask),
-                1,
-                ctypes.byref(mods),
-            )
-            libx11.XSync(dpy, 0)
-            if failed == 0 and not x_errors:
-                grabbed_devices.append(dev_id)
+        def try_grab_devices(dev_ids):
+            grabbed = []
+            for dev_id in dev_ids:
+                ev_mask = XIEventMask(dev_id, 8, mask_buf)
+                mods = XIGrabModifiers(XI_ANY_MODIFIER, 0)
+                x_errors.clear()
+                failed = libxi.XIGrabSwipeGestureBegin(
+                    dpy,
+                    dev_id,
+                    root,
+                    XI_GRAB_MODE_ASYNC,
+                    XI_GRAB_MODE_ASYNC,
+                    0,  # owner_events = False
+                    ctypes.byref(ev_mask),
+                    1,
+                    ctypes.byref(mods),
+                )
+                libx11.XSync(dpy, 0)
+                if failed == 0 and not x_errors:
+                    grabbed.append(dev_id)
+            return grabbed
+
+        # Prefer grabbing the slave touchpad device(s): Xorg detaches only the
+        # slave during the swipe, keeping Virtual Core Pointer ungrabbed so
+        # XTest ButtonPress/MotionNotify events reach client windows normally!
+        grab_mode_name = "xinput-2.4-slave"
+        grabbed_devices = try_grab_devices(slave_gesture_ids) if slave_gesture_ids else []
+        if not grabbed_devices:
+            grab_mode_name = "xinput-2.4-master"
+            grabbed_devices = try_grab_devices(target_masters)
 
         if not grabbed_devices:
             return False
@@ -596,7 +615,7 @@ def run_xinput24(injector, check_only=False):
         devices_report = gesture_device_names or [f"XInput 2.4 (device {d})" for d in grabbed_devices]
         emit({
             "t": "ready",
-            "mode": "xinput-2.4",
+            "mode": grab_mode_name,
             "xtest": injector.available,
             "devices": devices_report,
         })

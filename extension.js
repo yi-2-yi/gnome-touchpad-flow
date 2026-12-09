@@ -83,9 +83,11 @@ export default class TouchpadFlowExtension extends Extension {
             return true;
         }
 
-        // 2. Priority: Three-finger click-and-drag outside title bar (select text / drag items)
-        if (fingers === 3 && this._pointerDragger.tryBeginDrag()) {
+        // 2. Priority: Multi-finger click-and-drag (select text / drag items; default 4 fingers)
+        const dragFingers = this._settings.get_int('pointer-drag-fingers');
+        if (fingers === dragFingers && this._pointerDragger.tryBeginDrag()) {
             this._activeMode = 'pointer-drag';
+            console.log(`[TouchpadFlow] PointerDrag begin (${fingers}f)`);
             return true;
         }
 
