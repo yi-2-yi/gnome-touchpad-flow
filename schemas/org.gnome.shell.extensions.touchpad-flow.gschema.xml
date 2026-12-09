@@ -56,6 +56,26 @@
       <description>Distance in pixels required to unmaximize a maximized window when starting a three-finger drag.</description>
     </key>
 
+    <!-- ==================== Three-Finger Click & Drag (Text Selection) ==================== -->
+    <key name="enable-pointer-drag" type="b">
+      <default>true</default>
+      <summary>Enable three-finger click-and-drag outside title bar</summary>
+      <description>Simulate holding the primary mouse button and dragging when moving three fingers outside a window title bar (e.g., to select text or drag files).</description>
+    </key>
+
+    <key name="pointer-drag-only-in-window" type="b">
+      <default>true</default>
+      <summary>Only enable three-finger click-and-drag inside windows</summary>
+      <description>When enabled, three-finger drag selects text/drags inside windows while empty desktop areas still trigger 3-finger directional swipes.</description>
+    </key>
+
+    <key name="pointer-drag-sensitivity" type="d">
+      <default>1.2</default>
+      <range min="0.3" max="4.0"/>
+      <summary>Pointer drag sensitivity multiplier</summary>
+      <description>Controls pointer movement speed during three-finger click-and-drag text selection.</description>
+    </key>
+
     <!-- ==================== General Swipe Settings ==================== -->
     <key name="enable-three-finger-swipe" type="b">
       <default>true</default>

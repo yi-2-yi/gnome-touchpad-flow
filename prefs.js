@@ -172,6 +172,42 @@ export default class TouchpadFlowPreferences extends ExtensionPreferences {
         dragGroup.add(dragAnywhereRow);
 
         page.add(dragGroup);
+
+        // 3-Finger Click & Drag (Text Selection) group
+        const pointerDragGroup = new Adw.PreferencesGroup({
+            title: t.group_pointer_drag,
+            description: t.group_pointer_drag_desc,
+        });
+
+        const enablePointerDragRow = new Adw.SwitchRow({
+            title: t.row_enable_pointer_drag,
+            subtitle: t.row_enable_pointer_drag_sub,
+        });
+        settings.bind('enable-pointer-drag', enablePointerDragRow, 'active', Gio.SettingsBindFlags.DEFAULT);
+        pointerDragGroup.add(enablePointerDragRow);
+
+        const onlyInWindowRow = new Adw.SwitchRow({
+            title: t.row_pointer_drag_only_win,
+            subtitle: t.row_pointer_drag_only_win_sub,
+        });
+        settings.bind('pointer-drag-only-in-window', onlyInWindowRow, 'active', Gio.SettingsBindFlags.DEFAULT);
+        pointerDragGroup.add(onlyInWindowRow);
+
+        const pointerSensitivityRow = new Adw.SpinRow({
+            title: t.row_pointer_drag_sensitivity,
+            subtitle: t.row_pointer_drag_sensitivity_sub,
+            digits: 2,
+            adjustment: new Gtk.Adjustment({
+                lower: 0.3,
+                upper: 4.0,
+                step_increment: 0.1,
+                page_increment: 0.5,
+            }),
+        });
+        settings.bind('pointer-drag-sensitivity', pointerSensitivityRow, 'value', Gio.SettingsBindFlags.DEFAULT);
+        pointerDragGroup.add(pointerSensitivityRow);
+
+        page.add(pointerDragGroup);
         return page;
     }
 

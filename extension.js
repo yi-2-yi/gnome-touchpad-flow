@@ -6,18 +6,20 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import { ActionRunner } from './lib/actionRunner.js';
 import { GestureBackend } from './lib/gestureBackend.js';
 import { getLocalizedErrorMessage, getTranslations } from './lib/i18n.js';
+import { PointerDragger } from './lib/pointerDragger.js';
 import { WindowDragger } from './lib/windowDragger.js';
 
 export default class TouchpadFlowExtension extends Extension {
     enable() {
         this._settings = this.getSettings();
         this._dragger = new WindowDragger(this._settings);
+        this._pointerDragger = new PointerDragger(this._settings);
         this._actions = new ActionRunner(this._settings);
 
         this._accumX = 0;
         this._accumY = 0;
         this._activeFingers = 0;
-        this._activeMode = 'none'; // 'none' | 'drag' | 'swipe'
+        this._activeMode = 'none'; // 'none' | 'drag' | 'pointer-drag' | 'swipe'
         this._pendingActionTimeoutId = 0;
         this._notifiedError = false;
 
@@ -36,6 +38,10 @@ export default class TouchpadFlowExtension extends Extension {
         if (this._backend) {
             this._backend.destroy();
             this._backend = null;
+        }
+        if (this._pointerDragger) {
+            this._pointerDragger.destroy();
+            this._pointerDragger = null;
         }
         if (this._dragger) {
             this._dragger.destroy();
@@ -71,13 +77,19 @@ export default class TouchpadFlowExtension extends Extension {
 
         this._activeFingers = fingers;
 
-        // 1. Priority: Three-finger drag on a window title bar (macOS style)
+        // 1. Priority: Three-finger drag on a window title bar (move window)
         if (fingers === 3 && this._dragger.tryBeginDrag()) {
             this._activeMode = 'drag';
             return true;
         }
 
-        // 2. Fallback: Three-finger or four-finger customizable directional swipes
+        // 2. Priority: Three-finger click-and-drag outside title bar (select text / drag items)
+        if (fingers === 3 && this._pointerDragger.tryBeginDrag()) {
+            this._activeMode = 'pointer-drag';
+            return true;
+        }
+
+        // 3. Fallback: Three-finger or four-finger customizable directional swipes
         if (fingers === 3 && this._settings.get_boolean('enable-three-finger-swipe')) {
             this._activeMode = 'swipe';
             return true;
@@ -97,6 +109,11 @@ export default class TouchpadFlowExtension extends Extension {
 
         if (this._activeMode === 'drag') {
             this._dragger.updateDrag(dx, dy);
+            return;
+        }
+
+        if (this._activeMode === 'pointer-drag') {
+            this._pointerDragger.updateDrag(dx, dy);
             return;
         }
 
@@ -120,6 +137,11 @@ export default class TouchpadFlowExtension extends Extension {
 
         if (mode === 'drag') {
             this._dragger?.endDrag(cancelled);
+            return;
+        }
+
+        if (mode === 'pointer-drag') {
+            this._pointerDragger?.endDrag(cancelled);
             return;
         }
 
